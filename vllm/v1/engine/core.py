@@ -5,6 +5,7 @@ import queue
 import signal
 import threading
 import time
+import types
 from collections import defaultdict, deque
 from collections.abc import Callable, Generator
 from concurrent.futures import Future
@@ -12,7 +13,7 @@ from contextlib import ExitStack, contextmanager
 from functools import partial
 from inspect import isclass, signature
 from logging import DEBUG
-from typing import Any, TypeVar, cast
+from typing import Any, TypeVar, Union, cast, get_args, get_origin
 
 import msgspec
 import zmq
@@ -57,6 +58,7 @@ from vllm.v1.engine import (
     ReconfigureRankType,
     UtilityOutput,
     UtilityResult,
+    WakeUpParams,
 )
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -105,6 +107,8 @@ class EngineCore:
             )
 
         self.log_stats = log_stats
+        self._sleep_level = 0
+        self._include_finished_set = include_finished_set
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -649,41 +653,37 @@ class EngineCore:
                            but not processed. No GPU memory changes.
                 - Level 1: Offload model weights to CPU, discard KV cache.
                 - Level 2: Discard all GPU memory.
-            mode: Pause mode - how to deal with any existing requests, see
-                documentation of pause_scheduler method.
+                - Level 3: Prepare for hot-swap model switching. Like level 2
+                           but skips saving buffers (model will be replaced).
         """
+        if level >= 3 and self.scheduler.has_unfinished_requests():
+            raise RuntimeError(
+                "Cannot sleep at level 3 with in-flight requests. "
+                "Drain all requests first."
+            )
 
-        # Pause scheduler before sleeping.
-        clear_prefix_cache = level >= 1
-        pause_future = self.pause_scheduler(mode=mode, clear_cache=clear_prefix_cache)
-        if level < 1:
-            return pause_future
+        self._sleep_level = level
+        if level == 0:
+            # Level 0: Just pause scheduling, don't touch GPU
+            self.pause_scheduler()
+        else:
+            # Level 1+: Delegate to executor for GPU memory management
+            self.model_executor.sleep(level)
 
-        # Level 1+: Delegate to executor for GPU memory management
-        model_executor = self.model_executor
-        if pause_future is None:
-            model_executor.sleep(level)
-            return None
-
-        future = Future[Any]()
-
-        def pause_complete(f: Future):
-            try:
-                f.result()  # propagate any exception
-                future.set_result(model_executor.sleep(level))
-            except Exception as e:
-                future.set_exception(e)
-
-        logger.info("Waiting for in-flight requests to complete before sleeping...")
-        pause_future.add_done_callback(pause_complete)
-        return future
-
-    def wake_up(self, tags: list[str] | None = None):
+    def wake_up(
+        self, tags: list[str] | None = None, wake_up_params: WakeUpParams | None = None
+    ):
         """Wake up the engine from sleep.
 
         Args:
             tags: Tags to wake up. Use ["scheduling"] for level 0 wake up.
+            wake_up_params: If provided with level-3 sleep, triggers a full
+                model hot-swap while preserving infrastructure.
         """
+        if wake_up_params is not None and self._sleep_level == 3:
+            self._wake_up_level3(wake_up_params)
+            return
+
         if tags is not None and "scheduling" in tags:
             # Remove "scheduling" from tags if there are other tags to process.
             tags = [t for t in tags if t != "scheduling"]
@@ -693,6 +693,155 @@ class EngineCore:
 
         # Resume scheduling (applies to all levels)
         self.resume_scheduler()
+
+        self._sleep_level = 0
+
+    def _wake_up_level3(self, params: WakeUpParams):
+        """Perform a full model hot-swap while preserving infrastructure.
+
+        Orchestrates: build new config -> wake GPU -> load new model ->
+        re-profile KV cache -> rebuild scheduler.
+
+        On failure, the engine remains in level-3 sleep so a retry is possible.
+        """
+        logger.info("Starting level-3 wake-up: switching model to %s", params.model)
+
+        # 1) Build new VllmConfig from wake-up params.
+        new_vllm_config = self._build_new_config(params)
+
+        try:
+            # 2) Wake GPU memory, update worker configs, and load new model.
+            #    On failure, executor re-sleeps workers and re-raises.
+            self.model_executor.wake_up_level3(new_vllm_config)
+
+            # 3) Update our own config reference.
+            self.vllm_config = new_vllm_config
+
+            # 4) Re-profile memory and initialize KV caches.
+            num_gpu_blocks, num_cpu_blocks, kv_cache_config = (
+                self._initialize_kv_caches(new_vllm_config)
+            )
+            new_vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
+            new_vllm_config.cache_config.num_cpu_blocks = num_cpu_blocks
+            self.collective_rpc(
+                "initialize_cache", args=(num_gpu_blocks, num_cpu_blocks)
+            )
+
+            # 5) Rebuild structured output manager.
+            self.structured_output_manager = StructuredOutputManager(new_vllm_config)
+
+            # 6) Rebuild scheduler.
+            Scheduler = new_vllm_config.scheduler_config.get_scheduler_cls()
+
+            scheduler_block_size = (
+                new_vllm_config.cache_config.block_size
+                * new_vllm_config.parallel_config.decode_context_parallel_size
+                * new_vllm_config.parallel_config.prefill_context_parallel_size
+            )
+
+            self.scheduler = Scheduler(
+                vllm_config=new_vllm_config,
+                kv_cache_config=kv_cache_config,
+                structured_output_manager=self.structured_output_manager,
+                include_finished_set=self._include_finished_set,
+                log_stats=self.log_stats,
+                block_size=scheduler_block_size,
+            )
+
+            # 7) Rebuild multimodal receiver cache.
+            self.mm_receiver_cache = (
+                self.mm_registry.engine_receiver_cache_from_config(new_vllm_config)
+            )
+
+            # 8) Rebuild prefix caching hasher if needed.
+            if (
+                new_vllm_config.cache_config.enable_prefix_caching
+                or self.scheduler.get_kv_connector() is not None
+            ):
+                caching_hash_fn = get_hash_fn_by_name(
+                    new_vllm_config.cache_config.prefix_caching_hash_algo
+                )
+                init_none_hash(caching_hash_fn)
+                self.request_block_hasher = get_request_block_hasher(
+                    scheduler_block_size, caching_hash_fn
+                )
+            else:
+                self.request_block_hasher = None
+
+            # 9) Update pooling model flag.
+            self.is_pooling_model = (
+                new_vllm_config.model_config.runner_type == "pooling"
+            )
+        except Exception:
+            logger.exception(
+                "Level-3 wake-up failed for model %s", params.model
+            )
+            # _sleep_level remains 3 so a retry is possible
+            raise
+
+        self._sleep_level = 0
+        logger.info("Level-3 wake-up complete: now serving %s", params.model)
+
+    def _build_new_config(self, params: WakeUpParams) -> VllmConfig:
+        """Build a new VllmConfig for the target model."""
+        from vllm.config import ModelConfig
+        from vllm.config.utils import replace
+
+        old = self.vllm_config
+
+        # Build new ModelConfig with the target model.
+        new_model_config = ModelConfig(
+            model=params.model,
+            dtype=params.dtype or old.model_config.dtype,
+            max_model_len=params.max_model_len,
+            trust_remote_code=(
+                params.trust_remote_code
+                if params.trust_remote_code is not None
+                else old.model_config.trust_remote_code
+            ),
+            quantization=params.quantization or old.model_config.quantization,
+            enable_sleep_mode=True,
+            tokenizer_mode=old.model_config.tokenizer_mode,
+            seed=old.model_config.seed,
+            served_model_name=(
+                params.served_model_name
+                if params.served_model_name is not None
+                else None
+            ),
+        )
+
+        # Reset cache config block counts (will be re-profiled).
+        # Note: num_gpu_blocks/num_cpu_blocks are init=False fields,
+        # so they must be set after construction, not via replace().
+        new_cache_config = replace(
+            old.cache_config,
+            gpu_memory_utilization=(
+                params.gpu_memory_utilization
+                if params.gpu_memory_utilization is not None
+                else old.cache_config.gpu_memory_utilization
+            ),
+        )
+        new_cache_config.num_gpu_blocks = None
+        new_cache_config.num_cpu_blocks = None
+
+        # Build new VllmConfig with swapped model and cache configs.
+        # Clear compilation cache_dir so it gets regenerated from the
+        # new config hash (different model = different compiled graphs).
+        new_compilation_config = replace(
+            old.compilation_config,
+            cache_dir="",
+        )
+        new_compilation_config.local_cache_dir = None
+        new_compilation_config.static_forward_context = {}
+
+        new_vllm_config = replace(
+            old,
+            model_config=new_model_config,
+            cache_config=new_cache_config,
+            compilation_config=new_compilation_config,
+        )
+
+        return new_vllm_config
 
     def is_sleeping(self) -> bool:
         """Check if engine is sleeping at any level."""
@@ -1197,8 +1346,9 @@ class EngineCoreProc(EngineCore):
             client_idx, call_id, method_name, args = request
             output = UtilityOutput(call_id)
             # Lazily look-up utility method so that failure will be handled/returned.
-            get_result = lambda: (method := getattr(self, method_name)) and method(
-                *self._convert_msgspec_args(method, args)
+            get_result = lambda: (
+                (method := getattr(self, method_name))
+                and method(*self._convert_msgspec_args(method, args))
             )
             enqueue_output = lambda out: self.output_queue.put_nowait(
                 (client_idx, EngineCoreOutputs(utility_output=out))
@@ -1238,14 +1388,30 @@ class EngineCoreProc(EngineCore):
             return args
         arg_types = signature(method).parameters.values()
         assert len(args) <= len(arg_types)
-        return tuple(
-            msgspec.convert(v, type=p.annotation)
-            if isclass(p.annotation)
-            and issubclass(p.annotation, msgspec.Struct)
-            and not isinstance(v, p.annotation)
-            else v
-            for v, p in zip(args, arg_types)
-        )
+        converted = []
+        for v, p in zip(args, arg_types):
+            annotation = p.annotation
+            # Find the msgspec.Struct type, handling Union annotations
+            # (e.g. WakeUpParams | None).
+            struct_type = None
+            if isclass(annotation) and issubclass(annotation, msgspec.Struct):
+                struct_type = annotation
+            else:
+                origin = get_origin(annotation)
+                if origin is Union or origin is types.UnionType:
+                    for arg in get_args(annotation):
+                        if isclass(arg) and issubclass(arg, msgspec.Struct):
+                            struct_type = arg
+                            break
+            if (
+                struct_type is not None
+                and v is not None
+                and not isinstance(v, struct_type)
+            ):
+                converted.append(msgspec.convert(v, type=struct_type))
+            else:
+                converted.append(v)
+        return tuple(converted)
 
     def _send_engine_dead(self):
         """Send EngineDead status to the EngineCoreClient."""

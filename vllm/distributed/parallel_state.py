@@ -1890,6 +1890,80 @@ def destroy_model_parallel():
     _EPLB = None
 
 
+def reinitialize_ep_groups() -> None:
+    """Reinitialize EP and EPLB groups based on current vllm config.
+
+    Used during level-3 sleep wake-up when the new model may have
+    different MoE requirements than the original model. Preserves
+    all other parallel groups (TP, PP, DP, DCP, PCP).
+    """
+    global _EP, _EPLB
+
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+
+    new_is_moe = (config is not None and config.model_config is not None
+                  and config.model_config.is_moe)
+    new_enable_eplb = (config is not None
+                       and config.parallel_config is not None
+                       and config.parallel_config.enable_eplb)
+
+    old_has_ep = _EP is not None
+    old_has_eplb = _EPLB is not None
+
+    # If EP state matches, check if EPLB needs toggling
+    if new_is_moe == old_has_ep:
+        if new_is_moe and new_enable_eplb and not old_has_eplb:
+            pass  # fall through to creation below
+        elif not new_enable_eplb and old_has_eplb:
+            _EPLB.destroy()
+            _EPLB = None
+            return
+        else:
+            return
+
+    # Destroy old EP/EPLB if they exist
+    if _EPLB is not None:
+        _EPLB.destroy()
+        _EPLB = None
+    if _EP is not None:
+        _EP.destroy()
+        _EP = None
+
+    if not new_is_moe:
+        return  # Dense model — no EP needed
+
+    # Recreate EP group using same rank computation as
+    # initialize_model_parallel()
+    world_size = torch.distributed.get_world_size()
+    backend = torch.distributed.get_backend(
+        get_world_group().device_group)
+
+    data_parallel_size = config.parallel_config.data_parallel_size
+    tp = config.parallel_config.tensor_parallel_size
+    pp = config.parallel_config.pipeline_parallel_size
+    pcp = config.parallel_config.prefill_context_parallel_size
+
+    all_ranks = torch.arange(world_size).reshape(
+        -1, data_parallel_size, pp, pcp, tp)
+
+    group_ranks = (all_ranks.transpose(1, 2).reshape(
+        -1, data_parallel_size * pcp * tp).unbind(0))
+    group_ranks = [x.tolist() for x in group_ranks]
+
+    _EP = init_model_parallel_group(group_ranks,
+                                    get_world_group().local_rank,
+                                    backend,
+                                    group_name="ep")
+
+    if new_enable_eplb:
+        _EPLB = init_model_parallel_group(group_ranks,
+                                          get_world_group().local_rank,
+                                          backend,
+                                          group_name="eplb")
+
+
 def destroy_distributed_environment():
     global _WORLD, _NODE_COUNT
     if _WORLD:

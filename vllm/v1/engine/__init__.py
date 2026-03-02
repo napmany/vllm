@@ -238,6 +238,22 @@ class EngineCoreRequestType(enum.Enum):
     EXECUTOR_FAILED = b"\x04"
 
 
+class WakeUpParams(msgspec.Struct):
+    """Parameters for level-3 wake-up (hot-swap model switching).
+
+    When provided to wake_up(), triggers a full model switch while
+    preserving CUDA context, NCCL communicators, and worker processes.
+    """
+
+    model: str
+    max_model_len: int | None = None
+    gpu_memory_utilization: float | None = None
+    dtype: str | None = None
+    trust_remote_code: bool | None = None
+    served_model_name: str | list[str] | None = None
+    quantization: str | None = None
+
+
 class ReconfigureDistributedRequest(msgspec.Struct):
     new_data_parallel_size: int
     new_data_parallel_rank: int

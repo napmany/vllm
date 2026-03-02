@@ -155,7 +155,9 @@ class EngineCoreClient(ABC):
     def sleep(self, level: int = 1, mode: PauseMode = "abort") -> None:
         raise NotImplementedError
 
-    def wake_up(self, tags: list[str] | None = None) -> None:
+    def wake_up(
+        self, tags: list[str] | None = None, wake_up_params: Any = None
+    ) -> None:
         raise NotImplementedError
 
     def is_sleeping(self) -> bool:
@@ -232,7 +234,9 @@ class EngineCoreClient(ABC):
     async def sleep_async(self, level: int = 1, mode: PauseMode = "abort") -> None:
         raise NotImplementedError
 
-    async def wake_up_async(self, tags: list[str] | None = None) -> None:
+    async def wake_up_async(
+        self, tags: list[str] | None = None, wake_up_params: Any = None
+    ) -> None:
         raise NotImplementedError
 
     async def is_sleeping_async(self) -> bool:
@@ -322,8 +326,10 @@ class InprocClient(EngineCoreClient):
         result = self.engine_core.sleep(level, mode)
         assert result is None
 
-    def wake_up(self, tags: list[str] | None = None) -> None:
-        self.engine_core.wake_up(tags)
+    def wake_up(
+        self, tags: list[str] | None = None, wake_up_params: Any = None
+    ) -> None:
+        self.engine_core.wake_up(tags, wake_up_params=wake_up_params)
 
     def is_sleeping(self) -> bool:
         return self.engine_core.is_sleeping()
@@ -866,8 +872,10 @@ class SyncMPClient(MPClient):
     def sleep(self, level: int = 1, mode: PauseMode = "abort") -> None:
         self.call_utility("sleep", level, mode)
 
-    def wake_up(self, tags: list[str] | None = None) -> None:
-        self.call_utility("wake_up", tags)
+    def wake_up(
+        self, tags: list[str] | None = None, wake_up_params: Any = None
+    ) -> None:
+        self.call_utility("wake_up", tags, wake_up_params)
 
     def is_sleeping(self) -> bool:
         return self.call_utility("is_sleeping")
@@ -1102,8 +1110,10 @@ class AsyncMPClient(MPClient):
     async def sleep_async(self, level: int = 1, mode: PauseMode = "abort") -> None:
         await self.call_utility_async("sleep", level, mode)
 
-    async def wake_up_async(self, tags: list[str] | None = None) -> None:
-        await self.call_utility_async("wake_up", tags)
+    async def wake_up_async(
+        self, tags: list[str] | None = None, wake_up_params: Any = None
+    ) -> None:
+        await self.call_utility_async("wake_up", tags, wake_up_params)
 
     async def is_sleeping_async(self) -> bool:
         return await self.call_utility_async("is_sleeping")

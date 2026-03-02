@@ -362,8 +362,8 @@ class LLMEngine:
         if self.logger_manager is not None:
             self.logger_manager.record_sleep_state(1, level)
 
-    def wake_up(self, tags: list[str] | None = None):
-        self.engine_core.wake_up(tags)
+    def wake_up(self, tags: list[str] | None = None, wake_up_params=None):
+        self.engine_core.wake_up(tags, wake_up_params=wake_up_params)
 
         if self.logger_manager is not None:
             self.logger_manager.record_sleep_state(0, 0)
