@@ -25,6 +25,17 @@ from .yarn_scaling_rope import YaRNScalingRotaryEmbedding
 _ROPE_DICT: dict[tuple[Any, ...], RotaryEmbedding] = {}
 
 
+def clear_rope_cache() -> None:
+    """Clear the cached rotary embedding instances.
+
+    Must be called before level-3 model reload so that fresh
+    RotaryEmbedding objects (with valid cos_sin_cache buffers)
+    are created instead of reusing stale instances whose GPU
+    memory was unmapped during sleep.
+    """
+    _ROPE_DICT.clear()
+
+
 def get_rope(
     head_size: int,
     max_position: int,

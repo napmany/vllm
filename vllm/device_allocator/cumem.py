@@ -150,25 +150,41 @@ class CuMemAllocator:
             allocation_handle, self.current_tag
         )
         logger.debug(
-            "Allocated %s bytes for %s with address %s from cumem allocator",
+            "CUMEM ALLOC: %s bytes for tag=%s at addr=%s",
             allocation_handle[1],
             self.current_tag,
-            py_d_mem,
+            hex(py_d_mem),
         )
         return
 
     def _python_free_callback(self, ptr: int) -> HandleType:
         """
         Internal method to look up the allocation data
-        when memory is freed in the memory pool."""
-        data = self.pointer_to_data.pop(ptr)
+        when memory is freed in the memory pool.
+
+        For level-3 model swap, old allocations are moved to
+        _orphaned_data. Their pages are already unmapped, so the
+        C code's unmap_and_release will encounter a benign CUDA
+        error but still properly clean up the VA reservation and
+        handle memory.
+        """
+        data = self.pointer_to_data.pop(ptr, None)
+        if data is None:
+            orphaned = getattr(self, "_orphaned_data", None)
+            if orphaned is not None:
+                data = orphaned.pop(ptr, None)
+        if data is None:
+            logger.warning(
+                "Free callback for unknown pointer %s", ptr
+            )
+            raise KeyError(ptr)
         if data.cpu_backup_tensor is not None:
             data.cpu_backup_tensor = None
         logger.debug(
-            "Freed %s bytes for %s with address %s from cumem allocator",
+            "CUMEM FREE: %s bytes for tag=%s at addr=%s",
             data.handle[1],
             data.tag,
-            ptr,
+            hex(ptr),
         )
         return data.handle
 
@@ -284,10 +300,20 @@ class CuMemAllocator:
             # TODO: we should expose `empty_cache` method in the memory pool.
             # TODO: ask for help from PyTorch team to expose this method.
             allocations = data[0].snapshot()
+            freed_count = 0
+            kept_count = 0
             for allocation in allocations:
                 if allocation["allocated_size"] == 0:
+                    freed_count += 1
                     handle = self._python_free_callback(allocation["address"])
                     unmap_and_release(handle)
+                else:
+                    kept_count += 1
+            logger.debug(
+                "use_memory_pool(%s) exit: freed %d cached blocks, "
+                "kept %d live blocks, pointer_to_data has %d entries",
+                tag, freed_count, kept_count, len(self.pointer_to_data),
+            )
             self.current_tag = old_tag
 
     def get_current_usage(self) -> int:

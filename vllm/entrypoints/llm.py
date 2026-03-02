@@ -1684,7 +1684,18 @@ class LLM:
             self.reset_prefix_cache()
         self.llm_engine.sleep(level=level)
 
-    def wake_up(self, tags: list[str] | None = None):
+    def wake_up(
+        self,
+        tags: list[str] | None = None,
+        *,
+        model: str | None = None,
+        max_model_len: int | None = None,
+        gpu_memory_utilization: float | None = None,
+        dtype: str | None = None,
+        trust_remote_code: bool | None = None,
+        served_model_name: str | list[str] | None = None,
+        quantization: str | None = None,
+    ):
         """
         Wake up the engine from sleep mode. See the [sleep][vllm.LLM.sleep]
         method for more details.
@@ -1696,8 +1707,53 @@ class LLM:
                 is reallocated. wake_up should be called with all tags
                 (or None) before the engine is used again.
                 Use tags=["scheduling"] to resume from level 0 sleep.
+            model: If provided, performs a level-3 hot-swap model switch.
+            max_model_len: Override max model length for the new model.
+            gpu_memory_utilization: Override GPU memory utilization.
+            dtype: Override dtype for the new model.
+            trust_remote_code: Override trust_remote_code.
+            served_model_name: Override served model name(s).
+            quantization: Override quantization method.
         """
-        self.llm_engine.wake_up(tags)
+        wake_up_params = None
+        if model is not None:
+            from vllm.v1.engine import WakeUpParams
+
+            wake_up_params = WakeUpParams(
+                model=model,
+                max_model_len=max_model_len,
+                gpu_memory_utilization=gpu_memory_utilization,
+                dtype=dtype,
+                trust_remote_code=trust_remote_code,
+                served_model_name=served_model_name,
+                quantization=quantization,
+            )
+
+        self.llm_engine.wake_up(tags, wake_up_params=wake_up_params)
+
+        if wake_up_params is not None:
+            self._refresh_after_model_switch()
+
+    def _refresh_after_model_switch(self) -> None:
+        """Refresh cached references after a level-3 model switch."""
+        from vllm.plugins.io_processors import get_io_processor
+        from vllm.renderers import renderer_from_config
+        from vllm.v1.engine.input_processor import InputProcessor
+
+        self.model_config = self.llm_engine.vllm_config.model_config
+        self.llm_engine.renderer = renderer_from_config(self.llm_engine.vllm_config)
+        self.renderer = self.llm_engine.renderer
+        self.llm_engine.io_processor = get_io_processor(
+            self.llm_engine.vllm_config,
+            self.model_config.io_processor_plugin,
+        )
+        self.io_processor = self.llm_engine.io_processor
+        self.llm_engine.input_processor = InputProcessor(
+            self.llm_engine.vllm_config, self.renderer
+        )
+        self.input_processor = self.llm_engine.input_processor
+        # Invalidate cached repr
+        self._cached_repr = None
 
     def get_metrics(self) -> list["Metric"]:
         """Return a snapshot of aggregated metrics from Prometheus.

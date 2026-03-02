@@ -897,11 +897,93 @@ class AsyncLLM(EngineClient):
         if self.logger_manager is not None:
             self.logger_manager.record_sleep_state(1, level)
 
-    async def wake_up(self, tags: list[str] | None = None) -> None:
-        await self.engine_core.wake_up_async(tags)
+    async def wake_up(
+        self,
+        tags: list[str] | None = None,
+        *,
+        model: str | None = None,
+        max_model_len: int | None = None,
+        gpu_memory_utilization: float | None = None,
+        dtype: str | None = None,
+        trust_remote_code: bool | None = None,
+        served_model_name: str | list[str] | None = None,
+        quantization: str | None = None,
+    ) -> None:
+        wake_up_params = None
+        if model is not None:
+            from vllm.v1.engine import WakeUpParams
+
+            wake_up_params = WakeUpParams(
+                model=model,
+                max_model_len=max_model_len,
+                gpu_memory_utilization=gpu_memory_utilization,
+                dtype=dtype,
+                trust_remote_code=trust_remote_code,
+                served_model_name=served_model_name,
+                quantization=quantization,
+            )
+
+        await self.engine_core.wake_up_async(tags, wake_up_params=wake_up_params)
+
+        if wake_up_params is not None:
+            self._rebuild_frontend(wake_up_params)
 
         if self.logger_manager is not None:
             self.logger_manager.record_sleep_state(0, 0)
+
+    def _rebuild_frontend(self, params: Any) -> None:
+        """Reload tokenizer, renderer, and processors after a model switch.
+
+        In multiprocessing mode the engine core runs in a separate process
+        and has already built a new VllmConfig. We must mirror that config
+        change on the frontend side so that the tokenizer, renderer, and
+        IO/output processors match the new model.
+        """
+        from vllm.config import ModelConfig
+        from vllm.config.utils import replace
+
+        # Cancel the output_handler so the next _run_output_handler() call
+        # creates a new one that captures the fresh output_processor and
+        # renderer references (the old handler's closure is stale).
+        if self.output_handler is not None:
+            self.output_handler.cancel()
+            self.output_handler = None
+
+        # Build a new ModelConfig for the target model (mirrors what
+        # EngineCore._build_new_config does on the engine side).
+        old = self.vllm_config
+        new_model_config = ModelConfig(
+            model=params.model,
+            dtype=params.dtype or old.model_config.dtype,
+            max_model_len=params.max_model_len,
+            trust_remote_code=(
+                params.trust_remote_code
+                if params.trust_remote_code is not None
+                else old.model_config.trust_remote_code
+            ),
+            quantization=params.quantization or old.model_config.quantization,
+            enable_sleep_mode=True,
+            tokenizer_mode=old.model_config.tokenizer_mode,
+            seed=old.model_config.seed,
+        )
+        self.vllm_config = replace(old, model_config=new_model_config)
+        self.model_config = new_model_config
+
+        # Refresh frontend components with the new config
+        self.renderer = renderer_from_config(self.vllm_config)
+        self.io_processor = get_io_processor(
+            self.vllm_config,
+            self.model_config.io_processor_plugin,
+        )
+        self.input_processor = InputProcessor(self.vllm_config, self.renderer)
+        self.output_processor = OutputProcessor(
+            self.renderer.tokenizer,
+            log_stats=self.log_stats,
+            stream_interval=self.vllm_config.scheduler_config.stream_interval,
+            tracing_enabled=(
+                self.observability_config.otlp_traces_endpoint is not None
+            ),
+        )
 
     async def is_sleeping(self) -> bool:
         return await self.engine_core.is_sleeping_async()

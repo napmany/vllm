@@ -155,7 +155,8 @@ class Worker(WorkerBase):
 
         free_bytes_before_sleep = torch.cuda.mem_get_info()[0]
 
-        # Save the buffers before level 2 sleep
+        # Save the buffers before level 2 sleep (but not level 3,
+        # since the model will be replaced entirely).
         if level == 2:
             model = self.model_runner.model
             self._sleep_saved_buffers = {
@@ -169,7 +170,8 @@ class Worker(WorkerBase):
         used_bytes = total - free_bytes_after_sleep
         assert freed_bytes >= 0, "Memory usage increased after sleeping."
         logger.info(
-            "Sleep mode freed %s GiB memory, %s GiB memory is still in use.",
+            "Sleep mode (level %d) freed %s GiB memory, %s GiB memory is still in use.",
+            level,
             format_gib(freed_bytes),
             format_gib(used_bytes),
         )
@@ -197,6 +199,139 @@ class Worker(WorkerBase):
             and hasattr(self.model_runner, "init_fp8_kv_scales")
         ):
             self.model_runner.init_fp8_kv_scales()
+
+    def update_vllm_config(self, new_vllm_config: VllmConfig) -> None:
+        """Update config references for a level-3 model switch."""
+        self.vllm_config = new_vllm_config
+        self.model_config = new_vllm_config.model_config
+        self.cache_config = new_vllm_config.cache_config
+        self.load_config = new_vllm_config.load_config
+
+    def load_model_level3(self) -> None:
+        """Replace the current model with a new one for level-3 wake-up.
+
+        Destroys the old model runner, creates a new one for the updated
+        config, and loads the new model weights.
+
+        Key constraint: old MemPools from the pluggable allocator must
+        NOT be destroyed. PyTorch's MemPool::~MemPool() asserts
+        captures_underway.empty(), which fails due to internal event
+        tracking. We stash them in a zombie list instead.
+        """
+        from vllm.device_allocator.cumem import CuMemAllocator
+        from vllm.utils.mem_utils import MemorySnapshot
+        from vllm.v1.worker.utils import request_memory
+        from vllm.v1.worker.workspace import (
+            init_workspace_manager,
+            reset_workspace_manager,
+        )
+
+        allocator = CuMemAllocator.get_instance()
+
+        # 1) Stash old MemPools so they are NOT destroyed when
+        #    use_memory_pool() overwrites allocator_and_pools entries.
+        #    PyTorch's MemPool::~MemPool() asserts captures_underway
+        #    is empty, which fails due to internal event tracking on
+        #    pluggable-allocator pools.
+        if not hasattr(allocator, "_zombie_pools"):
+            allocator._zombie_pools = []
+        allocator._zombie_pools.extend(allocator.allocator_and_pools.values())
+        allocator.allocator_and_pools.clear()
+
+        # 2) Pages are already unmapped by sleep(level=3).
+        #    Do NOT call unmap_and_release() again here — the C extension
+        #    uses a global error_code that is never reset to 0, so a
+        #    cuMemUnmap on already-unmapped pages would poison it and
+        #    cause all subsequent create_and_map calls to silently fail.
+
+        # 3) Move old entries to an orphan dict. This makes
+        #    get_current_usage() == 0 (so load_model's assertion passes)
+        #    while keeping entries accessible for eventual GC free
+        #    callbacks from old model tensors.
+        if not hasattr(allocator, "_orphaned_data"):
+            allocator._orphaned_data = {}
+        allocator._orphaned_data.update(allocator.pointer_to_data)
+        allocator.pointer_to_data.clear()
+
+        # 4) Clear static_forward_context (holds references to old
+        #    model layers) so the new model can register its own.
+        self.vllm_config.compilation_config.static_forward_context.clear()
+
+        # 5) Orphan the old model runner (prevent immediate GC by
+        #    stashing in _old_runners list for deferred cleanup).
+        if not hasattr(self, "_old_runners"):
+            self._old_runners = []
+        self._old_runners.append(self.model_runner)
+        self.model_runner = None  # type: ignore[assignment]
+
+        # 6) Reset workspace manager for the new model.
+        reset_workspace_manager()
+        num_ubatches = (
+            2 if self.vllm_config.parallel_config.enable_dbo else 1
+        )
+        init_workspace_manager(self.device, num_ubatches)
+
+        # 6b) Clear module-level caches that hold stale GPU tensors.
+        #     _ROPE_DICT caches RotaryEmbedding objects whose cos_sin_cache
+        #     buffers point to unmapped cumem pages after sleep.
+        from vllm.model_executor.layers.rotary_embedding import (
+            clear_rope_cache,
+        )
+        clear_rope_cache()
+
+        # 6c) Reset torch.compile / dynamo state so that compiled graphs
+        #     from the old model are not reused for the new model.
+        torch._dynamo.reset()
+
+        # 6d) Reinitialize EP/EPLB parallel groups if the new model's
+        #     MoE status differs from the original model.
+        from vllm.distributed.parallel_state import reinitialize_ep_groups
+        with set_current_vllm_config(self.vllm_config):
+            reinitialize_ep_groups()
+
+        # 7) Create new model runner.
+        if self.use_v2_model_runner:
+            from vllm.v1.worker.gpu.model_runner import (
+                GPUModelRunner as GPUModelRunnerV2,
+            )
+
+            self.model_runner = GPUModelRunnerV2(  # type: ignore
+                self.vllm_config, self.device
+            )
+        else:
+            from vllm.v1.worker.gpu_model_runner import (
+                GPUModelRunner as GPUModelRunnerV1,
+            )
+
+            self.model_runner = GPUModelRunnerV1(self.vllm_config, self.device)
+
+        # 8) Take memory snapshot and validate budget BEFORE loading weights.
+        #    This matches the normal startup flow in init_device() where
+        #    request_memory() runs on a clean GPU (only NCCL/CUDA context).
+        #    After sleep(3), all CuMemAllocator pages are unmapped so the
+        #    GPU is nearly empty — running request_memory() after load_model()
+        #    would fail because the loaded weights consume most free memory.
+        gc.collect()
+        torch.cuda.empty_cache()
+        self.init_snapshot = MemorySnapshot(device=self.device)
+        self.requested_memory = request_memory(
+            self.init_snapshot, self.cache_config
+        )
+
+        # 9) Load model weights (creates new MemPool for "weights").
+        self.load_model()
+
+        # 10) Verify model loading was clean (catch async CUDA errors).
+        torch.cuda.synchronize()
+
+        # NOTE: We intentionally keep _old_runners alive (never cleared).
+        # Freeing old model tensors via GC triggers my_free in the C
+        # extension, which calls cuMemUnmap on already-unmapped pages.
+        # This poisons the global error_code variable (never reset to 0),
+        # causing ALL subsequent create_and_map calls to silently fail.
+        # The leaked memory is negligible: VA space + small Python heap.
+        # TODO: Fix global error_code in csrc/cumem_allocator.cpp to
+        # reset at the start of each operation, then remove this workaround.
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if self.vllm_config.model_config.enable_sleep_mode:

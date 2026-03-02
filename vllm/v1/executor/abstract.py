@@ -102,6 +102,7 @@ class Executor(ABC):
         self.observability_config = vllm_config.observability_config
         self._init_executor()
         self.is_sleeping = False
+        self._sleep_level = 0
         self.sleeping_tags: set[str] = set()
         self.kv_output_aggregator: KVOutputAggregator | None = None
 
@@ -309,6 +310,7 @@ class Executor(ABC):
         time_after_sleep = time.perf_counter()
         self.sleeping_tags = {"weights", "kv_cache"}
         self.is_sleeping = True
+        self._sleep_level = level
         logger.info(
             "It took %.6f seconds to fall asleep.", time_after_sleep - time_before_sleep
         )
@@ -339,6 +341,53 @@ class Executor(ABC):
             self.sleeping_tags.clear()
         if not self.sleeping_tags:
             self.is_sleeping = False
+
+    def wake_up_level3(self, new_vllm_config: VllmConfig):
+        """Wake from level-3 sleep with a new model.
+
+        Updates worker configs and loads the new model.
+        load_model_level3 handles GPU memory directly (unmap old pages,
+        allocate new ones) without the wasteful wake_up→unmap cycle.
+        On failure, re-sleeps workers so the engine stays in level-3 sleep
+        and a retry is possible.
+        """
+        try:
+            # 1) Update worker configs to point to the new model.
+            self.collective_rpc(
+                "update_vllm_config",
+                kwargs=dict(new_vllm_config=new_vllm_config),
+            )
+
+            # 2) Load the new model on all workers.
+            #    This directly unmaps old allocations and loads new weights
+            #    without first re-mapping old pages (which wake_up would do).
+            self.collective_rpc("load_model_level3")
+        except Exception:
+            # Re-sleep workers so the engine remains in level-3 sleep.
+            # This may fail if pages are already unmapped (e.g. failure
+            # happened before new allocations), so we catch and log.
+            logger.exception("Level-3 wake-up failed, re-sleeping workers")
+            try:
+                self.collective_rpc("sleep", kwargs=dict(level=3))
+            except Exception:
+                logger.warning(
+                    "Re-sleep after failed level-3 wake-up also failed "
+                    "(pages may already be unmapped). Continuing."
+                )
+            self.is_sleeping = True
+            self._sleep_level = 3
+            self.sleeping_tags = {"weights", "kv_cache"}
+            raise
+
+        # 3) Update executor's own config references.
+        self.vllm_config = new_vllm_config
+        self.model_config = new_vllm_config.model_config
+        self.cache_config = new_vllm_config.cache_config
+
+        # 4) Reset sleeping state.
+        self.sleeping_tags.clear()
+        self.is_sleeping = False
+        self._sleep_level = 0
 
     def reinitialize_distributed(
         self, reconfig_request: ReconfigureDistributedRequest

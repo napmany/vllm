@@ -153,8 +153,24 @@ class EngineClient(ABC):
         ...
 
     @abstractmethod
-    async def wake_up(self, tags: list[str] | None = None) -> None:
-        """Wake up the engine"""
+    async def wake_up(
+        self,
+        tags: list[str] | None = None,
+        *,
+        model: str | None = None,
+        max_model_len: int | None = None,
+        gpu_memory_utilization: float | None = None,
+        dtype: str | None = None,
+        trust_remote_code: bool | None = None,
+        served_model_name: str | list[str] | None = None,
+        quantization: str | None = None,
+    ) -> None:
+        """Wake up the engine.
+
+        If ``model`` is provided, performs a level-3 hot-swap model switch:
+        the existing model is replaced while preserving CUDA context, NCCL
+        communicators, worker processes, and the HTTP server.
+        """
         ...
 
     @abstractmethod

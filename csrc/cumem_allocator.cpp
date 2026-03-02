@@ -99,6 +99,7 @@ void create_and_map(unsigned long long device, ssize_t size, CUdeviceptr d_mem,
                     CUmemGenericAllocationHandle** p_memHandle,
                     unsigned long long* chunk_sizes, size_t num_chunks) {
 #endif
+  error_code = no_error;  // Reset stale errors from prior operations
   ensure_context(device);
   // Define memory allocation properties
   CUmemAllocationProp prop = {};
@@ -200,6 +201,7 @@ void unmap_and_release(unsigned long long device, ssize_t size,
 #endif
   // std::cout << "unmap_and_release: device=" << device << ", size=" << size <<
   // ", d_mem=" << d_mem << ", p_memHandle=" << p_memHandle << std::endl;
+  error_code = no_error;  // Reset stale errors from prior operations
   ensure_context(device);
 #ifndef USE_ROCM
   CUDA_CHECK(cuMemUnmap(d_mem, size));
@@ -426,6 +428,7 @@ void* my_malloc(ssize_t size, int device, CUstream stream) {
 
 // use CUstream instead of cudaStream_t, to avoid including cuda_runtime_api.h
 void my_free(void* ptr, ssize_t size, int device, CUstream stream) {
+  error_code = no_error;  // Reset stale errors from prior operations
   // get memory handle from the pointer
   if (!g_python_free_callback) {
     std::cerr << "ERROR: g_python_free_callback not set.\n";

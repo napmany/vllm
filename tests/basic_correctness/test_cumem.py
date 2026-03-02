@@ -245,6 +245,94 @@ def test_deep_sleep_async():
     asyncio.run(test())
 
 
+@create_new_process_for_each_test()
+def test_sleep_level3_model_switch():
+    """Test hot-swap model switching via level-3 sleep."""
+    model_a = "hmellor/tiny-random-LlamaForCausalLM"
+    model_b = "facebook/opt-125m"
+    prompt = "Hello world"
+    sampling_params = SamplingParams(temperature=0, max_tokens=5)
+
+    # Start with model A.
+    llm = LLM(model_a, enable_sleep_mode=True)
+    output_a = llm.generate(prompt, sampling_params)
+    assert len(output_a[0].outputs[0].text) > 0
+
+    # Sleep at level 3 and switch to model B.
+    llm.sleep(level=3)
+    llm.wake_up(model=model_b)
+
+    output_b = llm.generate(prompt, sampling_params)
+    assert len(output_b[0].outputs[0].text) > 0
+
+    # The outputs should differ since the models are different.
+    # (Not guaranteed but extremely likely for different architectures.)
+
+
+@create_new_process_for_each_test()
+def test_sleep_level3_same_model():
+    """Test level-3 sleep/wake with the same model gives deterministic results."""
+    model = "hmellor/tiny-random-LlamaForCausalLM"
+    prompt = "How are you?"
+    sampling_params = SamplingParams(temperature=0, max_tokens=10)
+
+    llm = LLM(model, enable_sleep_mode=True)
+    output_before = llm.generate(prompt, sampling_params)
+
+    # Sleep at level 3 and wake up with the same model.
+    llm.sleep(level=3)
+    llm.wake_up(model=model)
+
+    output_after = llm.generate(prompt, sampling_params)
+    assert output_before[0].outputs[0].text == output_after[0].outputs[0].text
+
+
+@create_new_process_for_each_test()
+def test_sleep_level3_with_params():
+    """Test level-3 wake-up with explicit max_model_len override."""
+    model = "hmellor/tiny-random-LlamaForCausalLM"
+    prompt = "Hello"
+    sampling_params = SamplingParams(temperature=0, max_tokens=5)
+
+    llm = LLM(model, enable_sleep_mode=True)
+    output1 = llm.generate(prompt, sampling_params)
+    assert len(output1[0].outputs[0].text) > 0
+
+    # Switch to same model but with a smaller max_model_len.
+    llm.sleep(level=3)
+    llm.wake_up(model=model, max_model_len=128)
+
+    output2 = llm.generate(prompt, sampling_params)
+    assert len(output2[0].outputs[0].text) > 0
+
+
+@create_new_process_for_each_test()
+def test_sleep_level3_error_recovery():
+    """Test that a failed level-3 wake-up keeps the engine in level-3 sleep
+    and a subsequent valid wake-up still works."""
+    model = "hmellor/tiny-random-LlamaForCausalLM"
+    prompt = "Hello"
+    sampling_params = SamplingParams(temperature=0, max_tokens=5)
+
+    llm = LLM(model, enable_sleep_mode=True)
+    output1 = llm.generate(prompt, sampling_params)
+    assert len(output1[0].outputs[0].text) > 0
+
+    # Sleep at level 3.
+    llm.sleep(level=3)
+
+    # Try waking with a nonexistent model — should fail.
+    # The error is wrapped by the engine core client as a generic Exception.
+    with pytest.raises(Exception, match="method failed"):  # noqa: B017
+        llm.wake_up(model="nonexistent/model-that-does-not-exist-12345")
+
+    # The engine should still be in level-3 sleep, so a valid wake-up
+    # should succeed.
+    llm.wake_up(model=model)
+    output2 = llm.generate(prompt, sampling_params)
+    assert output1[0].outputs[0].text == output2[0].outputs[0].text
+
+
 @requires_fp8
 def test_deep_sleep_fp8_kvcache():
     model = "Qwen/Qwen2-0.5B"
